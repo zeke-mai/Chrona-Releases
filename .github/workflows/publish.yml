@@ -1,0 +1,63 @@
+name: Publish Android
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 已上传签名 APK 的草稿编号
+        required: true
+        type: string
+
+permissions:
+  contents: write
+concurrency:
+  group: android-publication
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'zeke-mai/Chrona-Releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRAFT: ${{ inputs.draft }}
+    steps:
+      - name: 核对草稿及资产
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/releases/$DRAFT" > draft.json
+          jq -e '.draft and (.assets | length == 1) and (.assets[0].size < 134217728)' draft.json
+          tag=$(jq -r .tag_name draft.json)
+          [[ "$tag" =~ ^android-v([0-9]+\.[0-9]+\.[0-9]+(-(rc|beta)\.[0-9]+)?)$ ]]
+          version=${BASH_REMATCH[1]}
+          if [[ "$version" == *-* ]]; then jq -e '.prerelease' draft.json; else jq -e '.prerelease == false' draft.json; fi
+          name=$(jq -r .assets[0].name draft.json)
+          code=${name%.apk}
+          code=${code##*-}
+          [[ "$code" =~ ^[1-9][0-9]*$ && "$name" == "Chrona-Android-$version-$code.apk" ]]
+          asset=$(jq -r .assets[0].id draft.json)
+          gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$asset" > "$name"
+          sha256sum "$name" > SHA256SUMS.txt
+          [[ "sha256:$(cut -d' ' -f1 SHA256SUMS.txt)" == "$(jq -r .assets[0].digest draft.json)" ]]
+          printf 'NAME=%s\nCODE=%s\nVERSION=%s\nTAG=%s\n' "$name" "$code" "$version" "$tag" >> "$GITHUB_ENV"
+      - name: 校验 APK 签名、包名、版本和对齐
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$NAME" > certs.txt
+          test "$(grep -c 'certificate SHA-256 digest:' certs.txt)" = 1
+          grep -Fx 'Signer #1 certificate SHA-256 digest: b1e5ff320c02e85502f51e8b7b2a22c672afff967fea2fb0c6bb662af0e3126e' certs.txt
+          "$tools/zipalign" -c -P 16 4 "$NAME"
+          "$tools/aapt2" dump badging "$NAME" > package.txt
+          grep -F "package: name='local.chrona.mobile' versionCode='$CODE' versionName='$VERSION'" package.txt
+          if grep -q application-debuggable package.txt; then exit 1; fi
+      - name: 附加校验值并发布
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/$DRAFT" > current.json
+          diff <(jq -S '[.draft,.tag_name,.prerelease,.assets[].id]' draft.json) <(jq -S '[.draft,.tag_name,.prerelease,.assets[].id]' current.json)
+          gh release upload "$TAG" SHA256SUMS.txt
+          gh api -X PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false --jq .html_url
